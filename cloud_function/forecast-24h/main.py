@@ -55,6 +55,7 @@ HRRR_MAX_AGE_HOURS = 14        # newest run older than this = something is wrong
 # 20 percentiles, each the middle of a 5% slice of the chances (2.5%, 7.5%, ..., 97.5%), same as the Lab 6C notebook
 POOL_QUANTILES = [0.025, 0.075, 0.125, 0.175, 0.225, 0.275, 0.325, 0.375, 0.425, 0.475, 0.525, 0.575, 0.625, 0.675, 0.725,
                   0.775, 0.825, 0.875, 0.925, 0.975]
+ISO_FORECAST_KEY = f"{ENERGY_PREFIX}/datasets/isone_ct_forecast_master.csv"
 WEATHER_KEY = f"{ENERGY_PREFIX}/datasets/bdl_weather_forecast_master.csv"
 LOAD_KEY = f"{ENERGY_PREFIX}/datasets/ct_load_5min_hourly_master.csv"
 LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
@@ -246,6 +247,65 @@ def pooled_range(bucket, card, targets, load, nws_weather, now):
     return low, expected, high, info
 
 
+def iso_blend(bucket, card, targets, low, preds, high):
+    """Mix ISO New England's published Connecticut forecast into the expected value and rebuild the range around it.
+
+    Read entirely from the model card, so nothing here needs a redeploy to change:
+        "iso_weight"         0 = off (default), 1 = use ISO alone as the expected value
+        "iso_band_scale"     how much to shrink the range once it sits on ISO (default 1.0)
+        "iso_max_age_hours"  ignore an ISO forecast issued longer ago than this (default 18)
+
+    An hour ISO does not cover, or a run with no ISO file at all, keeps your own numbers untouched.
+    Returns (low, expected, high, info)."""
+    weight = float(card.get("iso_weight", 0.0))
+    if weight <= 0:
+        return low, preds, high, {"iso_hours_used": 0}
+    weight = min(weight, 1.0)
+    blob = bucket.blob(ISO_FORECAST_KEY)
+    if not blob.exists():
+        return low, preds, high, {"iso_hours_used": 0, "iso_note": "no isone_ct_forecast_master.csv"}
+
+    table = pd.read_csv(io.BytesIO(blob.download_as_bytes()))
+    table["issued_at_utc"] = pd.to_datetime(table["issued_at_utc"], utc=True)
+    table["target_hour_utc"] = pd.to_datetime(table["target_hour_utc"], utc=True)
+    table["isone_forecast_mw"] = pd.to_numeric(table["isone_forecast_mw"], errors="coerce")
+    table = table.dropna(subset=["isone_forecast_mw"])
+
+    max_age = float(card.get("iso_max_age_hours", 18))
+    cutoff = pd.Timestamp(datetime.now(timezone.utc)) - pd.Timedelta(hours=max_age)
+    table = table[table["issued_at_utc"] >= cutoff]
+    if len(table) == 0:
+        return low, preds, high, {"iso_hours_used": 0, "iso_note": "every ISO forecast is stale"}
+
+    table = table.sort_values(["target_hour_utc", "issued_at_utc"])
+    newest = table.drop_duplicates("target_hour_utc", keep="last").set_index("target_hour_utc")
+    iso = newest["isone_forecast_mw"].reindex(pd.DatetimeIndex(targets)).to_numpy(dtype=float)
+    covered = ~np.isnan(iso)
+    if not covered.any():
+        return low, preds, high, {"iso_hours_used": 0, "iso_note": "ISO covers none of the next 24 hours"}
+
+    scale = float(card.get("iso_band_scale", 1.0))
+    new_preds = np.array(preds, dtype=float)
+    new_low = np.array(low, dtype=float)
+    new_high = np.array(high, dtype=float)
+
+    below = new_preds[covered] - new_low[covered]          # the shape of your own range, kept
+    above = new_high[covered] - new_preds[covered]
+    blended = (1.0 - weight) * new_preds[covered] + weight * iso[covered]
+    new_preds[covered] = blended
+    new_low[covered] = blended - scale * below
+    new_high[covered] = blended + scale * above
+    new_low = np.minimum(new_low, new_preds)
+    new_high = np.maximum(new_high, new_preds)
+
+    info = {"iso_hours_used": int(covered.sum()),
+            "iso_weight": weight,
+            "iso_band_scale": scale,
+            "iso_newest_issued_utc": newest["issued_at_utc"].max().isoformat(),
+            "iso_mean_shift_mw": round(float(np.mean(blended - np.array(preds, dtype=float)[covered])), 1)}
+    return new_low, new_preds, new_high, info
+
+
 def run_once(dry_run: bool = False) -> dict:
     bucket = storage.Client(project=PROJECT_ID).bucket(GCS_BUCKET)
     if not bucket.blob(MODEL_KEY).exists():
@@ -302,6 +362,13 @@ def run_once(dry_run: bool = False) -> dict:
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
+
+    iso_info = {"iso_hours_used": 0}
+    try:                         # a broken ISO blend never costs you your own forecast
+        low, preds, high, iso_info = iso_blend(bucket, card, targets, low, preds, high)
+    except Exception as err:
+        iso_info = {"iso_hours_used": 0, "iso_error": str(err)[:300]}
+
     out = pd.DataFrame({"issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "lead_hours": np.arange(1, HOURS_AHEAD + 1),
@@ -318,6 +385,7 @@ def run_once(dry_run: bool = False) -> dict:
                "range_error": range_error,
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
+    summary.update(iso_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
