@@ -247,13 +247,19 @@ def pooled_range(bucket, card, targets, load, nws_weather, now):
     return low, expected, high, info
 
 
-def iso_blend(bucket, card, targets, low, preds, high):
+def iso_blend(bucket, card, targets, low, preds, high, load):
     """Mix ISO New England's published Connecticut forecast into the expected value and rebuild the range around it.
 
     Read entirely from the model card, so nothing here needs a redeploy to change:
         "iso_weight"         0 = off (default), 1 = use ISO alone as the expected value
         "iso_band_scale"     how much to shrink the range once it sits on ISO (default 1.0)
         "iso_max_age_hours"  ignore an ISO forecast issued longer ago than this (default 18)
+        "iso_bias_hours"     0 = off (default). Otherwise: look back this many hours at ISO's forecasts for
+                             hours that are now over, compare them with the load that actually arrived, and
+                             take that average error off ISO's numbers before blending. Self-correcting, so
+                             it follows ISO rather than freezing one day's bias into the model.
+        "iso_bias_damping"   how much of the measured bias to remove (default 1.0)
+        "iso_bias_cap"       never shift ISO by more than this many MW (default 250)
 
     An hour ISO does not cover, or a run with no ISO file at all, keeps your own numbers untouched.
     Returns (low, expected, high, info)."""
@@ -270,6 +276,7 @@ def iso_blend(bucket, card, targets, low, preds, high):
     table["target_hour_utc"] = pd.to_datetime(table["target_hour_utc"], utc=True)
     table["isone_forecast_mw"] = pd.to_numeric(table["isone_forecast_mw"], errors="coerce")
     table = table.dropna(subset=["isone_forecast_mw"])
+    history = table                      # every version ISO published, for measuring its bias below
 
     max_age = float(card.get("iso_max_age_hours", 18))
     cutoff = pd.Timestamp(datetime.now(timezone.utc)) - pd.Timedelta(hours=max_age)
@@ -283,6 +290,27 @@ def iso_blend(bucket, card, targets, low, preds, high):
     covered = ~np.isnan(iso)
     if not covered.any():
         return low, preds, high, {"iso_hours_used": 0, "iso_note": "ISO covers none of the next 24 hours"}
+
+    # ISO has been running high for days. Measure that on hours that are already over, and take it off.
+    bias = 0.0
+    bias_n = 0
+    look_back = float(card.get("iso_bias_hours", 0))
+    if look_back > 0 and load is not None and len(load) > 0:
+        recent = history[history["target_hour_utc"] <= load.index.max()]
+        recent = recent[recent["target_hour_utc"] >= load.index.max() - pd.Timedelta(hours=look_back)]
+        recent = recent[recent["issued_at_utc"] < recent["target_hour_utc"]]
+        recent = recent.sort_values(["target_hour_utc", "issued_at_utc"]).drop_duplicates("target_hour_utc", keep="last")
+        truth = load.reindex(pd.DatetimeIndex(recent["target_hour_utc"])).to_numpy(dtype=float)
+        guess = recent["isone_forecast_mw"].to_numpy(dtype=float)
+        both = ~np.isnan(truth) & ~np.isnan(guess)
+        bias_n = int(both.sum())
+        if bias_n >= 6:
+            bias = float(np.mean(guess[both] - truth[both])) * float(card.get("iso_bias_damping", 1.0))
+            cap = abs(float(card.get("iso_bias_cap", 250)))
+            bias = float(np.clip(bias, -cap, cap))
+        else:
+            bias = 0.0
+    iso = iso - bias
 
     scale = float(card.get("iso_band_scale", 1.0))
     new_preds = np.array(preds, dtype=float)
@@ -301,6 +329,8 @@ def iso_blend(bucket, card, targets, low, preds, high):
     info = {"iso_hours_used": int(covered.sum()),
             "iso_weight": weight,
             "iso_band_scale": scale,
+            "iso_bias_removed_mw": round(bias, 1),
+            "iso_bias_hours_measured": bias_n,
             "iso_newest_issued_utc": newest["issued_at_utc"].max().isoformat(),
             "iso_mean_shift_mw": round(float(np.mean(blended - np.array(preds, dtype=float)[covered])), 1)}
     return new_low, new_preds, new_high, info
@@ -365,7 +395,7 @@ def run_once(dry_run: bool = False) -> dict:
 
     iso_info = {"iso_hours_used": 0}
     try:                         # a broken ISO blend never costs you your own forecast
-        low, preds, high, iso_info = iso_blend(bucket, card, targets, low, preds, high)
+        low, preds, high, iso_info = iso_blend(bucket, card, targets, low, preds, high, load)
     except Exception as err:
         iso_info = {"iso_hours_used": 0, "iso_error": str(err)[:300]}
 
